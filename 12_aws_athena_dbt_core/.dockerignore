@@ -1,0 +1,7 @@
+dbt_discord/target/
+dbt_discord/dbt_packages/
+dbt_discord/logs/
+**/__pycache__/
+*.pyc
+.env
+README.md

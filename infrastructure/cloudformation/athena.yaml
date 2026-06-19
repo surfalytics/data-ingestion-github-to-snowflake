@@ -1,0 +1,157 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  AWS Athena + Glue Data Catalog for the surfalytics Discord data lake.
+  Registers a Glue database and an EXTERNAL table over the NDJSON copy of the
+  Discord message exports in s3://${DataLakeBucket}/${NdjsonPrefix}/, plus a
+  dedicated Athena workgroup whose query results land in the same bucket.
+
+  The table uses the OpenX JSON SerDe (one JSON object per line) and Athena
+  PARTITION PROJECTION on a date column `dt` — so no crawler, MSCK REPAIR, or
+  ALTER TABLE ADD PARTITION is ever needed; new days are queryable immediately.
+
+  IMPORTANT: the source files under discord/ are pretty-printed JSON arrays,
+  which the JSON SerDe cannot read. Run 11_aws_athena_data_lake/src/
+  convert_discord_to_ndjson.py first to materialize the NDJSON copy this table
+  points at. Deploy with: bash infrastructure/scripts/deploy-stack.sh athena
+
+Parameters:
+  DataLakeBucket:
+    Type: String
+    Default: surfalytics-data-lake-raw
+    Description: >
+      Fixed bucket name holding the Discord data lake. Unlike the raw-csv bucket,
+      this is NOT suffixed with the account id.
+
+  DatabaseName:
+    Type: String
+    Default: surfalytics_discord
+    Description: Glue Data Catalog database name.
+
+  NdjsonPrefix:
+    Type: String
+    Default: discord_ndjson
+    Description: S3 prefix (no leading/trailing slash) holding the NDJSON copy the table reads.
+
+  AthenaResultsPrefix:
+    Type: String
+    Default: athena-results
+    Description: S3 prefix in the data-lake bucket where Athena writes query results.
+
+  PartitionStartDate:
+    Type: String
+    Default: '2023-10-28'
+    Description: First day present in the data lake; lower bound of the dt partition projection range.
+
+Resources:
+
+  # ── Glue Data Catalog database ────────────────────────────────────────────────
+  DiscordDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: !Ref DatabaseName
+        Description: Surfalytics Discord message exports (data lake).
+
+  # ── EXTERNAL table over the NDJSON Discord messages ───────────────────────────
+  # OpenX JSON SerDe reads one JSON object per line. Partition projection makes
+  # the dt=date partition self-describing from the S3 path, so no crawler runs.
+  DiscordMessagesTable:
+    Type: AWS::Glue::Table
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseName: !Ref DiscordDatabase
+      TableInput:
+        Name: discord_messages
+        Description: Discord messages, one JSON object per line, partitioned by day (dt).
+        TableType: EXTERNAL_TABLE
+        PartitionKeys:
+          - Name: dt
+            Type: string
+        Parameters:
+          classification: json
+          projection.enabled: 'true'
+          projection.dt.type: date
+          projection.dt.range: !Sub '${PartitionStartDate},NOW'
+          projection.dt.format: yyyy-MM-dd
+          projection.dt.interval: '1'
+          projection.dt.interval.unit: DAYS
+          storage.location.template: !Sub 's3://${DataLakeBucket}/${NdjsonPrefix}/${!dt}/'
+        StorageDescriptor:
+          Location: !Sub 's3://${DataLakeBucket}/${NdjsonPrefix}/'
+          InputFormat: org.apache.hadoop.mapred.TextInputFormat
+          OutputFormat: org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat
+          SerdeInfo:
+            SerializationLibrary: org.openx.data.jsonserde.JsonSerDe
+            Parameters:
+              ignore.malformed.json: 'true'
+          Columns:
+            - Name: message_id
+              Type: string
+            - Name: channel_name
+              Type: string
+            - Name: channel_id
+              Type: string
+            - Name: thread_name
+              Type: string
+            - Name: thread_id
+              Type: string
+            - Name: author
+              Type: string
+            - Name: author_id
+              Type: string
+            - Name: content
+              Type: string
+            - Name: timestamp
+              Type: string
+            - Name: attachments
+              Type: array<string>
+            - Name: reactions
+              Type: array<struct<emoji:string,count:int>>
+
+  # ── Athena workgroup ──────────────────────────────────────────────────────────
+  DiscordWorkGroup:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Name: surfalytics-athena
+      Description: Workgroup for querying the surfalytics Discord data lake.
+      State: ENABLED
+      WorkGroupConfiguration:
+        EnforceWorkGroupConfiguration: true
+        PublishCloudWatchMetricsEnabled: false
+        ResultConfiguration:
+          OutputLocation: !Sub 's3://${DataLakeBucket}/${AthenaResultsPrefix}/'
+      Tags:
+        - Key: Purpose
+          Value: surfalytics-discord-athena
+
+Outputs:
+  DatabaseName:
+    Description: Glue Data Catalog database name.
+    Value: !Ref DiscordDatabase
+    Export:
+      Name: !Sub '${AWS::StackName}-DatabaseName'
+
+  TableName:
+    Description: Glue table name for the Discord messages.
+    Value: !Ref DiscordMessagesTable
+    Export:
+      Name: !Sub '${AWS::StackName}-TableName'
+
+  WorkGroupName:
+    Description: Athena workgroup to run queries against.
+    Value: !Ref DiscordWorkGroup
+    Export:
+      Name: !Sub '${AWS::StackName}-WorkGroupName'
+
+  ResultsLocation:
+    Description: S3 location where Athena writes query results.
+    Value: !Sub 's3://${DataLakeBucket}/${AthenaResultsPrefix}/'
+    Export:
+      Name: !Sub '${AWS::StackName}-ResultsLocation'
+
+  NdjsonLocation:
+    Description: S3 location the external table reads NDJSON from.
+    Value: !Sub 's3://${DataLakeBucket}/${NdjsonPrefix}/'
+    Export:
+      Name: !Sub '${AWS::StackName}-NdjsonLocation'

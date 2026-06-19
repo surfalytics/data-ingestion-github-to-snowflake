@@ -12,6 +12,31 @@ Parameters:
     Default: surfalytics-raw-csv
     Description: Bucket name is ${Prefix}-${AWS::AccountId}.
 
+  DataLakeBucket:
+    Type: String
+    Default: surfalytics-data-lake-raw
+    Description: >
+      Fixed bucket name for the Discord data lake queried via Athena (Week 11).
+      Unlike the raw-csv bucket, this is NOT suffixed with the account id.
+
+  AthenaResultsPrefix:
+    Type: String
+    Default: athena-results
+    Description: Prefix in the data-lake bucket where Athena writes query results.
+
+  AthenaWorkGroupName:
+    Type: String
+    Default: surfalytics-athena
+    Description: Athena workgroup the ingestion user is allowed to run queries in.
+
+  AthenaRegion:
+    Type: String
+    Default: us-west-2
+    Description: >
+      Region where the Athena workgroup + Glue catalog for the Discord data lake live.
+      This differs from the IAM stack's own region because the data-lake bucket
+      (surfalytics-data-lake-raw) is in us-west-2 while the rest of the pipeline is us-east-1.
+
   IngestionUserName:
     Type: String
     Default: surfalytics-s3-ingestion
@@ -126,6 +151,17 @@ Resources:
               - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/surfalytics-*'
               - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/batch/surfalytics-*'
               - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/batch/surfalytics-*:*'
+              - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws-glue/*'
+              - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws-glue/*:*'
+          - Sid: GlueRun
+            Effect: Allow
+            Action:
+              - glue:StartJobRun
+              - glue:GetJobRun
+              - glue:GetJobRuns
+              - glue:GetJob
+              - glue:BatchStopJobRun
+            Resource: !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:job/surfalytics-*'
           - Sid: ECRGetAuthToken
             Effect: Allow
             Action: ecr:GetAuthorizationToken
@@ -169,6 +205,190 @@ Resources:
             Resource:
               - !Sub 'arn:aws:states:${AWS::Region}:${AWS::AccountId}:stateMachine:surfalytics-*'
               - !Sub 'arn:aws:states:${AWS::Region}:${AWS::AccountId}:execution:surfalytics-*:*'
+
+  # ── Athena / Glue catalog access for the ingestion user (Week 11) ─────────────
+  # Lets the surfalytics-lab profile run Athena queries against the Discord data
+  # lake: run queries in the workgroup, read catalog metadata, read NDJSON data,
+  # and read/write query results. Partition projection means Athena resolves
+  # partitions from the table definition (no GetPartitions S3 calls), but the
+  # Glue read actions are granted anyway for console browsing.
+
+  IngestionAthenaPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub '${AWS::StackName}-athena-access'
+      Users:
+        - !Ref IngestionUserName
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AthenaRunQueries
+            Effect: Allow
+            Action:
+              - athena:StartQueryExecution
+              - athena:StopQueryExecution
+              - athena:GetQueryExecution
+              - athena:GetQueryResults
+              - athena:GetQueryResultsStream
+              - athena:ListQueryExecutions
+              - athena:GetWorkGroup
+            Resource:
+              - !Sub 'arn:aws:athena:${AthenaRegion}:${AWS::AccountId}:workgroup/${AthenaWorkGroupName}'
+          - Sid: AthenaDataCatalog
+            Effect: Allow
+            Action:
+              - athena:GetDataCatalog
+              - athena:ListDataCatalogs
+              - athena:ListWorkGroups
+            Resource: '*'
+          - Sid: GlueCatalogRead
+            Effect: Allow
+            Action:
+              - glue:GetDatabase
+              - glue:GetDatabases
+              - glue:GetTable
+              - glue:GetTables
+              - glue:GetPartition
+              - glue:GetPartitions
+            Resource:
+              - !Sub 'arn:aws:glue:${AthenaRegion}:${AWS::AccountId}:catalog'
+              - !Sub 'arn:aws:glue:${AthenaRegion}:${AWS::AccountId}:database/surfalytics_discord'
+              - !Sub 'arn:aws:glue:${AthenaRegion}:${AWS::AccountId}:table/surfalytics_discord/*'
+          - Sid: DataLakeRead
+            Effect: Allow
+            Action:
+              - s3:GetObject
+            Resource: !Sub 'arn:aws:s3:::${DataLakeBucket}/*'
+          - Sid: DataLakeList
+            Effect: Allow
+            Action:
+              - s3:ListBucket
+              - s3:GetBucketLocation
+            Resource: !Sub 'arn:aws:s3:::${DataLakeBucket}'
+          - Sid: AthenaResultsReadWrite
+            Effect: Allow
+            Action:
+              - s3:GetObject
+              - s3:PutObject
+            Resource: !Sub 'arn:aws:s3:::${DataLakeBucket}/${AthenaResultsPrefix}/*'
+
+  # ── dbt-core (Week 12) write access: Athena + Glue catalog + S3 Iceberg ───────
+  # The Week 11 IngestionAthenaPolicy is read-only; dbt also needs to CREATE the
+  # marts database, CREATE/UPDATE/DELETE Iceberg tables, and write Parquet data.
+  # DbtAccessPolicy is self-contained and attached to BOTH the ingestion user
+  # (local docker runs) and the dbt ECS task role (Fargate runs from MWAA later).
+
+  DbtTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: surfalytics-dbt-athena-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        # Lets the ECS agent pull the image from ECR and write task logs.
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Tags:
+        - Key: Purpose
+          Value: surfalytics-dbt-athena
+
+  DbtAccessPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub '${AWS::StackName}-dbt-access'
+      Users:
+        - !Ref IngestionUserName
+      Roles:
+        - !Ref DbtTaskRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AthenaRunQueries
+            Effect: Allow
+            Action:
+              - athena:StartQueryExecution
+              - athena:StopQueryExecution
+              - athena:GetQueryExecution
+              - athena:GetQueryResults
+              - athena:GetQueryResultsStream
+              - athena:ListQueryExecutions
+              - athena:GetWorkGroup
+            Resource:
+              - !Sub 'arn:aws:athena:${AthenaRegion}:${AWS::AccountId}:workgroup/${AthenaWorkGroupName}'
+          - Sid: AthenaDataCatalog
+            Effect: Allow
+            Action:
+              - athena:GetDataCatalog
+              - athena:ListDataCatalogs
+            Resource: '*'
+          - Sid: GlueSourceRead
+            Effect: Allow
+            Action:
+              - glue:GetDatabase
+              - glue:GetDatabases
+              - glue:GetTable
+              - glue:GetTables
+              - glue:GetPartition
+              - glue:GetPartitions
+              - glue:BatchGetPartition
+            Resource:
+              - !Sub 'arn:aws:glue:${AthenaRegion}:${AWS::AccountId}:catalog'
+              - !Sub 'arn:aws:glue:${AthenaRegion}:${AWS::AccountId}:database/surfalytics_discord'
+              - !Sub 'arn:aws:glue:${AthenaRegion}:${AWS::AccountId}:table/surfalytics_discord/*'
+          - Sid: GlueMartsWrite
+            Effect: Allow
+            Action:
+              - glue:CreateDatabase
+              - glue:GetDatabase
+              - glue:GetDatabases
+              - glue:CreateTable
+              - glue:UpdateTable
+              - glue:DeleteTable
+              - glue:GetTable
+              - glue:GetTables
+              - glue:GetTableVersion
+              - glue:GetTableVersions
+              - glue:CreatePartition
+              - glue:UpdatePartition
+              - glue:DeletePartition
+              - glue:BatchCreatePartition
+              - glue:BatchDeletePartition
+              - glue:GetPartition
+              - glue:GetPartitions
+              - glue:BatchGetPartition
+            Resource:
+              - !Sub 'arn:aws:glue:${AthenaRegion}:${AWS::AccountId}:catalog'
+              - !Sub 'arn:aws:glue:${AthenaRegion}:${AWS::AccountId}:database/surfalytics_discord_marts'
+              - !Sub 'arn:aws:glue:${AthenaRegion}:${AWS::AccountId}:table/surfalytics_discord_marts/*'
+          - Sid: DataLakeReadSource
+            Effect: Allow
+            Action:
+              - s3:GetObject
+            Resource: !Sub 'arn:aws:s3:::${DataLakeBucket}/discord_ndjson/*'
+          - Sid: DataLakeList
+            Effect: Allow
+            Action:
+              - s3:ListBucket
+              - s3:GetBucketLocation
+            Resource: !Sub 'arn:aws:s3:::${DataLakeBucket}'
+          - Sid: IcebergWarehouseReadWrite
+            Effect: Allow
+            Action:
+              - s3:GetObject
+              - s3:PutObject
+              - s3:DeleteObject
+            Resource: !Sub 'arn:aws:s3:::${DataLakeBucket}/iceberg/*'
+          - Sid: AthenaResultsReadWrite
+            Effect: Allow
+            Action:
+              - s3:GetObject
+              - s3:PutObject
+              - s3:DeleteObject
+            Resource: !Sub 'arn:aws:s3:::${DataLakeBucket}/${AthenaResultsPrefix}/*'
 
   # ── Shared execution role (Lambda + Fargate/Batch) ────────────────────────────
   # Assumed at runtime by Lambda functions and Fargate Batch tasks.
@@ -291,3 +511,9 @@ Outputs:
     Value: !Ref AWS::Region
     Export:
       Name: !Sub '${AWS::StackName}-AwsRegion'
+
+  DbtTaskRoleArn:
+    Description: IAM role ARN for the dbt-core ECS task (Week 12). Used as both execution + task role.
+    Value: !GetAtt DbtTaskRole.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-DbtTaskRoleArn'
