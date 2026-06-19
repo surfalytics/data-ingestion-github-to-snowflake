@@ -1,0 +1,148 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  AWS Glue (Spark / glueetl) job for the surfalytics GitHub ingestion pipeline.
+  Creates a dedicated Glue service role and a Glue ETL job whose PySpark script
+  lives in S3. Unlike batch.yaml/ecs.yaml (which import the shared Lambda role),
+  Glue cannot assume that role, so this stack owns its own role
+  (surfalytics-glue-role) trusted by glue.amazonaws.com.
+  Prerequisites: the script must be uploaded to s3://${Bucket}/${ScriptS3Key}
+  before the first job run (09_aws_glue_pyspark_query_github_api/deploy.sh does this).
+  Deploy with: bash infrastructure/scripts/deploy-stack.sh glue
+
+Parameters:
+  BucketNamePrefix:
+    Type: String
+    Default: surfalytics-raw-csv
+    Description: Bucket name is ${Prefix}-${AWS::AccountId}. Holds both the Glue script and the CSV output.
+
+  GitHubTokenSecretName:
+    Type: String
+    Default: surfalytics/data-ingestion/github-token
+    Description: Secrets Manager secret name for the GitHub PAT.
+
+  ScriptS3Key:
+    Type: String
+    Default: glue-scripts/extract_github_data_spark.py
+    Description: Key (inside the bucket) where the PySpark job script is uploaded.
+
+  GlueVersion:
+    Type: String
+    Default: '4.0'
+    Description: Glue runtime version (4.0 = Spark 3.3 / Python 3.10).
+
+  WorkerType:
+    Type: String
+    Default: G.1X
+    AllowedValues:
+      - G.1X
+      - G.2X
+      - G.4X
+      - G.8X
+    Description: Glue worker type.
+
+  NumberOfWorkers:
+    Type: Number
+    Default: 2
+    MinValue: 2
+    Description: Number of Glue workers.
+
+  TargetRows:
+    Type: Number
+    Default: 1000
+    Description: Default number of repositories to collect (overridable per run via --TARGET_ROWS).
+
+Resources:
+
+  # ── Dedicated Glue service role ───────────────────────────────────────────────
+  # Glue cannot assume the shared surfalytics-lambda-github-role (not trusted by
+  # glue.amazonaws.com), so this stack owns its own role. Scoped to our bucket
+  # and the GitHub token secret; AWSGlueServiceRole covers Glue-internal needs.
+
+  GlueJobRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: surfalytics-glue-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: glue.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSGlueServiceRole
+      Policies:
+        - PolicyName: S3Access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadWriteRawCsv
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                Resource: !Sub 'arn:aws:s3:::${BucketNamePrefix}-${AWS::AccountId}/*'
+              - Sid: ListRawCsvBucket
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub 'arn:aws:s3:::${BucketNamePrefix}-${AWS::AccountId}'
+        - PolicyName: SecretsManagerAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadGitHubTokenSecret
+                Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                  - secretsmanager:DescribeSecret
+                Resource:
+                  - !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${GitHubTokenSecretName}-*'
+      Tags:
+        - Key: Purpose
+          Value: surfalytics-glue-github-ingest
+
+  # ── Glue ETL (Spark) job ──────────────────────────────────────────────────────
+
+  GlueJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: surfalytics-github-ingest-glue
+      Role: !GetAtt GlueJobRole.Arn
+      GlueVersion: !Ref GlueVersion
+      WorkerType: !Ref WorkerType
+      NumberOfWorkers: !Ref NumberOfWorkers
+      MaxRetries: 0
+      Timeout: 20
+      Command:
+        Name: glueetl
+        PythonVersion: '3'
+        ScriptLocation: !Sub 's3://${BucketNamePrefix}-${AWS::AccountId}/${ScriptS3Key}'
+      DefaultArguments:
+        '--S3_BUCKET': !Sub '${BucketNamePrefix}-${AWS::AccountId}'
+        '--S3_PREFIX': github-data
+        '--TARGET_ROWS': !Ref TargetRows
+        '--GITHUB_TOKEN_SECRET_NAME': !Ref GitHubTokenSecretName
+        # Glue 4.0 does not guarantee `requests`; install it on the cluster.
+        '--additional-python-modules': requests==2.32.3
+        '--enable-continuous-cloudwatch-log': 'true'
+      Tags:
+        Purpose: surfalytics-glue-github-ingest
+
+Outputs:
+  GlueJobName:
+    Description: Name of the Glue job (used by submit_job.sh start-job-run).
+    Value: !Ref GlueJob
+    Export:
+      Name: !Sub '${AWS::StackName}-GlueJobName'
+
+  GlueJobRoleArn:
+    Description: ARN of the dedicated Glue service role.
+    Value: !GetAtt GlueJobRole.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-GlueJobRoleArn'
+
+  ScriptLocation:
+    Description: S3 location the Glue job reads its script from.
+    Value: !Sub 's3://${BucketNamePrefix}-${AWS::AccountId}/${ScriptS3Key}'
+    Export:
+      Name: !Sub '${AWS::StackName}-ScriptLocation'

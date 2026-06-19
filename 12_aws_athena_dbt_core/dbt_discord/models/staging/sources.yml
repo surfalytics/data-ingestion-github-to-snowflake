@@ -1,0 +1,15 @@
+version: 2
+
+sources:
+  - name: discord
+    description: Week 11 Athena/Glue catalog — raw Discord messages over the NDJSON data lake.
+    database: "{{ env_var('DBT_SOURCE_CATALOG', 'awsdatacatalog') }}"
+    schema: "{{ env_var('DBT_SOURCE_SCHEMA', 'surfalytics_discord') }}"
+    tables:
+      - name: discord_messages
+        description: One row per Discord message, partitioned by day (dt). Partition projection.
+        columns:
+          - name: message_id
+            description: Discord message snowflake id (string).
+          - name: dt
+            description: Partition date (YYYY-MM-DD).

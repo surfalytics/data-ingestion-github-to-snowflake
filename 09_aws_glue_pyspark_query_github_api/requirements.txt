@@ -1,0 +1,6 @@
+# Local-reference / lint only — AWS Glue provides the Spark + Python runtime.
+# `requests` is installed onto the Glue cluster via the job's
+# --additional-python-modules argument (see infrastructure/cloudformation/glue.yaml).
+boto3==1.42.82
+requests==2.32.3
+pyspark==3.3.0

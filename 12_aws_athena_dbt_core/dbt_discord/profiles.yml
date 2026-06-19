@@ -1,0 +1,19 @@
+# dbt-athena connection profile. Every value is env-driven so the same image runs
+# locally (creds via env vars) and on ECS Fargate (creds via the task role).
+# Auth uses the default AWS credential chain — no access keys live in this file.
+discord_lakehouse:
+  target: prod
+  outputs:
+    prod:
+      type: athena
+      # Athena / Glue / data lake all live in us-west-2.
+      region_name: "{{ env_var('DBT_AWS_REGION', 'us-west-2') }}"
+      database: "{{ env_var('DBT_CATALOG', 'awsdatacatalog') }}"
+      schema: "{{ env_var('DBT_SCHEMA', 'surfalytics_discord_marts') }}"
+      # Query results (scratch). Reuses the Week 11 results bucket under a dbt/ prefix.
+      s3_staging_dir: "{{ env_var('DBT_S3_STAGING', 's3://surfalytics-data-lake-raw/athena-results/dbt/') }}"
+      # Iceberg table data warehouse. Separate prefix from the DuckLake data in lakehouse/.
+      s3_data_dir: "{{ env_var('DBT_S3_DATA', 's3://surfalytics-data-lake-raw/iceberg/') }}"
+      # Engine-v3 workgroup from Week 11 (required for Iceberg).
+      work_group: "{{ env_var('DBT_WORKGROUP', 'surfalytics-athena') }}"
+      threads: "{{ env_var('DBT_THREADS', '4') | int }}"

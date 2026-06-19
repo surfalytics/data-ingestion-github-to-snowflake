@@ -1,0 +1,3 @@
+# Local dependency for the NDJSON converter (src/convert_discord_to_ndjson.py).
+# The AWS CLI handles the Athena queries, so no extra runtime is needed for those.
+boto3>=1.34.0

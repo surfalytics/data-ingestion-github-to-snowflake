@@ -1,0 +1,55 @@
+version: 2
+
+models:
+  - name: dim_channel
+    description: One row per Discord channel.
+    columns:
+      - name: channel_key
+        tests: [unique, not_null]
+      - name: channel_id
+        tests: [unique, not_null]
+
+  - name: dim_author
+    description: One row per Discord author.
+    columns:
+      - name: author_key
+        tests: [unique, not_null]
+      - name: author_id
+        tests: [unique, not_null]
+
+  - name: dim_date
+    description: Calendar dimension covering the data range.
+    columns:
+      - name: date_day
+        tests: [unique, not_null]
+
+  - name: fct_messages
+    description: Message fact, one row per message_id.
+    columns:
+      - name: message_id
+        tests: [unique, not_null]
+      - name: channel_id
+        tests:
+          - not_null
+          - relationships:
+              to: ref('dim_channel')
+              field: channel_id
+      - name: author_id
+        tests:
+          - relationships:
+              to: ref('dim_author')
+              field: author_id
+
+  - name: fct_message_reactions
+    description: Reaction fact, one row per (message_id, emoji).
+    columns:
+      - name: emoji
+        tests: [not_null]
+      - name: reaction_count
+        tests: [not_null]
+
+  - name: fct_daily_channel_activity
+    description: Daily per-channel activity aggregate.
+    columns:
+      - name: message_count
+        tests: [not_null]

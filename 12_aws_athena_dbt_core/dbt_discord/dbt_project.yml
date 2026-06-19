@@ -1,0 +1,31 @@
+name: 'discord_lakehouse'
+version: '1.0.0'
+config-version: 2
+
+# Connection profile (see profiles.yml). Both live inside the image; DBT_PROFILES_DIR
+# points dbt at the project dir so it finds profiles.yml next to this file.
+profile: 'discord_lakehouse'
+
+model-paths: ["models"]
+analysis-paths: ["analyses"]
+test-paths: ["tests"]
+seed-paths: ["seeds"]
+macro-paths: ["macros"]
+snapshot-paths: ["snapshots"]
+
+clean-targets:
+  - "target"
+  - "dbt_packages"
+
+models:
+  discord_lakehouse:
+    # Everything lands in the single target schema (surfalytics_discord_marts) so the
+    # scoped IAM policy covers it — no per-folder +schema (which dbt would suffix).
+    staging:
+      # Staging stays an Athena view over the Week 11 source table — cheap, no storage.
+      +materialized: view
+    marts:
+      # Marts are the Iceberg lakehouse: real tables in surfalytics_discord_marts.
+      +materialized: table
+      +table_type: iceberg
+      +format: parquet

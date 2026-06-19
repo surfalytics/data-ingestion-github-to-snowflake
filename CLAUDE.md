@@ -16,9 +16,14 @@ Templates are in `infrastructure/cloudformation/`, organized by service:
 
 | Template | Stack name | What it creates |
 |---|---|---|
-| `iam.yaml` | `surfalytics-iam` | S3 policy, Secrets Manager policy, Lambda/ECR/Batch deploy policy, shared execution role |
+| `iam.yaml` | `surfalytics-iam` | S3 policy, Secrets Manager policy, Lambda/ECR/Batch/Glue deploy+run policy, shared execution role |
 | `serverless.yaml` | `surfalytics-serverless` | Extra CF + S3 + Lambda permissions for Serverless Framework deploys |
 | `batch.yaml` | `surfalytics-batch` | ECR repo, Fargate compute environment, job queue, job definition |
+| `glue.yaml` | `surfalytics-glue` | Glue Spark (glueetl) job + dedicated `surfalytics-glue-role` (Glue can't assume the shared role) |
+| `glue-python-shell.yaml` | `surfalytics-glue-python-shell` | Glue Python Shell job + dedicated `surfalytics-glue-pyshell-role` (Week 8, plain Python — no Spark) |
+| `mwaa.yaml` | `surfalytics-mwaa` | Week 10: self-contained MWAA env (`mw1.micro`) + own VPC (2 public/2 private subnets, 1 NAT), versioned DAGs bucket, `surfalytics-mwaa-execution-role` (MWAA needs airflow-trusted role + private subnets — doesn't import from `surfalytics-iam`) |
+| `athena.yaml` | `surfalytics-athena` | Week 11: Glue catalog database (`surfalytics_discord`) + EXTERNAL table (`discord_messages`) over the NDJSON Discord data lake, Athena workgroup (`surfalytics-athena`). Query perms for the ingestion user live in `iam.yaml` (`IngestionAthenaPolicy`) |
+| `dbt.yaml` | `surfalytics-dbt` | Week 12: ECR repo (`surfalytics-dbt-athena`) + ECS Fargate task def for the dbt-core image (us-east-1; targets Athena us-west-2). dbt write perms (`DbtTaskRole` + `DbtAccessPolicy`) live in `iam.yaml` |
 
 Deploy order: `iam` first (exports the execution role ARN), then `batch`.
 
@@ -112,6 +117,129 @@ bash submit_job.sh --target-rows 1000 --wait
 aws logs tail /aws/batch/surfalytics-github-ingest --follow --profile surfalytics-lab
 ```
 
+### Week 8 — AWS Glue (Python Shell)
+```bash
+# One-time: deploy IAM (grants user Glue run perms), then create the role + job
+AWS_PROFILE=local bash infrastructure/scripts/deploy-stack.sh iam
+AWS_PROFILE=local bash infrastructure/scripts/deploy-stack.sh glue-pyshell
+
+# Upload the plain Python script to S3 (re-run after each edit)
+cd 08_aws_glue_python_shell_query_github_api
+bash deploy.sh
+
+# Start a job run
+bash submit_job.sh --target-rows 1000 --wait
+
+# Monitor logs
+aws logs tail /aws-glue/python-jobs/output --follow --profile surfalytics-lab
+```
+Runs the plain `extract_github_data.py` (no Spark) on a 1/16-DPU Python Shell job. The Week 8 copy
+strips `rich` (not preinstalled) and uses `parse_known_args()` so Glue's injected args don't crash
+argparse; `requests` is installed via the job's `--additional-python-modules`. Separate from Week 9
+(`glue.yaml`): its own role `surfalytics-glue-pyshell-role` and job `surfalytics-github-ingest-glue-pyshell`.
+Output is the standard single CSV: `github-data/github_repos_YYYYMMDD_HHMMSS.csv`.
+
+### Week 9 — AWS Glue (PySpark)
+```bash
+# One-time: deploy IAM (grants user Glue run perms) — see CloudFormation section above
+bash infrastructure/scripts/deploy-stack.sh iam
+
+# Upload PySpark script to S3 + deploy the Glue stack (creates surfalytics-glue-role + job)
+cd 09_aws_glue_pyspark_query_github_api
+bash deploy.sh
+
+# Start a job run
+bash submit_job.sh --target-rows 1000 --wait
+
+# Monitor logs
+aws logs tail /aws-glue/jobs/output --follow --profile surfalytics-lab
+```
+Glue can't assume the shared `surfalytics-lambda-github-role`, so `glue.yaml` creates its own
+`surfalytics-glue-role`. Output is Spark-native: `github-data/run_YYYYMMDD_HHMMSS/part-*.csv`.
+
+### Week 10 — Amazon MWAA (Managed Airflow)
+```bash
+# 1. Create the MWAA env + its own VPC (~20–30 min — MWAA is slow to create)
+bash infrastructure/scripts/deploy-stack.sh mwaa
+
+# 2. Upload the DAG + requirements.txt to the DAGs bucket (re-run after each edit)
+bash infrastructure/scripts/upload-mwaa-dags.sh
+
+# 3. Open the WebserverUrl stack output, unpause + trigger the DAGs
+# Monitor logs in the Airflow UI or CloudWatch log group airflow-surfalytics-github-mwaa-Task
+```
+Two DAGs (both `schedule="@daily"`):
+- `github_to_s3_daily` runs `dags/github_ingest.py` in-process — an adaptation of
+  `extract_github_data.py` that swaps `rich`→stdlib `logging` and `pandas`→stdlib `csv` (so the only
+  MWAA dependency is `requests`). Output: single CSV `github-data/github_repos_*.csv`. Tunable via
+  Airflow Variables (`github_target_rows`, `github_s3_bucket`, etc.).
+- `glue_spark_to_s3_daily` (`dags/glue_spark_to_s3_dag.py`) only *orchestrates*: boto3
+  `StartJobRun` on the Week 9 Glue job `surfalytics-github-ingest-glue`, then polls to completion
+  (needs the `surfalytics-glue` stack deployed). The MWAA role's `RunGlueJobs` statement grants
+  `glue:StartJobRun`/`GetJobRun`. Output: Spark-native `github-data/run_*/part-*.csv`.
+
+MWAA requires private subnets, so `mwaa.yaml` builds its own VPC + 1 NAT gateway (always-on cost —
+see week README for teardown).
+
+### Week 11 — AWS Athena (Discord data lake)
+```bash
+# 0. One-time: re-deploy IAM so the ingestion user gets Athena query perms
+bash infrastructure/scripts/deploy-stack.sh iam
+
+# 1. Convert pretty-printed JSON arrays -> NDJSON, then deploy the Athena stack
+cd 11_aws_athena_data_lake
+bash deploy.sh                 # add --skip-convert if data is already NDJSON
+
+# 2. Query as the restricted ingestion user (profile surfalytics-lab)
+bash run_query.sh --query 'SELECT count(*) FROM surfalytics_discord.discord_messages'
+bash run_query.sh sql/sample_queries.sql   # runs the FIRST statement in the file
+```
+Queries `s3://surfalytics-data-lake-raw/discord/` (Discord message exports, one file per day).
+The raw files are **pretty-printed JSON arrays**, which Athena's JSON SerDe can't read (it needs
+NDJSON — one object per line), so `src/convert_discord_to_ndjson.py` rewrites them under
+`discord_ndjson/<date>/messages.json` and the table points there. The table uses **partition
+projection** on a `dt` date column (no crawler / `MSCK` / `ALTER TABLE`). Query results land in
+`s3://surfalytics-data-lake-raw/athena-results/`. `sql/create_*.sql` are manual DDL equivalents of
+the CloudFormation-managed database/table for running directly in the Athena console.
+
+**Region gotcha:** the `surfalytics-data-lake-raw` bucket is in **us-west-2**, so the Athena
+workgroup + Glue catalog (and the Week 11 scripts) run in **us-west-2** — unlike the rest of the
+repo (us-east-1). The `surfalytics-iam` stack stays in us-east-1 (IAM is global) but its
+`AthenaRegion` param (default `us-west-2`) scopes the `IngestionAthenaPolicy` ARNs to where the
+workgroup/catalog actually live.
+
+### Week 12 — dbt-core + Athena (Iceberg)
+```bash
+# 0. One-time: deploy IAM so the ingestion user + dbt task role get write perms
+bash infrastructure/scripts/deploy-stack.sh iam
+
+# 1. Deploy the dbt stack (ECR repo + ECS task def) + build & push the image
+cd 12_aws_athena_dbt_core
+bash deploy.sh
+
+# 2. Build the Iceberg marts (runs dbt locally against us-west-2 with surfalytics-lab creds)
+bash run_dbt_local.sh                       # dbt build
+bash run_dbt_local.sh run --select fct_messages
+
+# 3. Query the marts with the Week 11 runner
+bash ../11_aws_athena_data_lake/run_query.sh \
+  --query 'SELECT count(*) FROM surfalytics_discord_marts.fct_messages'
+```
+Turns the Week 11 `sample_queries.sql` into a dbt star schema: a staging **view**
+(`stg_discord_messages`) over `surfalytics_discord.discord_messages`, then **Iceberg** dims
+(`dim_channel`, `dim_author`, `dim_date`) + facts (`fct_messages`, `fct_message_reactions`,
+`fct_daily_channel_activity`) in `surfalytics_discord_marts`. dbt uses the **dbt-athena-community**
+adapter, the Week 11 engine-v3 workgroup `surfalytics-athena`, and writes Iceberg data to
+`s3://surfalytics-data-lake-raw/iceberg/` (separate from the unrelated DuckLake data in
+`lakehouse/main/`). dbt creates the marts database itself on first run.
+
+**Region split:** ECR repo + ECS task def (`dbt.yaml`, stack `surfalytics-dbt`) are in **us-east-1**
+with the rest of the repo + MWAA; the dbt container targets Athena/Glue/S3 in **us-west-2** via
+`DBT_AWS_REGION`. dbt **write** perms live in `iam.yaml` (`DbtTaskRole` + `DbtAccessPolicy`, attached
+to both the ingestion user for local runs and the ECS task role). The MWAA DAG
+(`10_aws_managed_airflow/dags/discord_dbt_dag.py`, `EcsRunTaskOperator`) is a **paused scaffold** —
+enabling it needs `ecs:RunTask`/`iam:PassRole` added to the MWAA role (see DAG header).
+
 ## Lambda Deployment — Week 3 (`deploy.sh`)
 
 1. Installs `requests` + `rich` into `package/` folder
@@ -161,3 +289,6 @@ Week 1 uses `AWS_PROFILE`; Week 2/3 use `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS
 | `surfalytics-batch` | ECR repo, Fargate compute environment, job queue, job definition |
 | `surfalytics-serverless` | Serverless Framework deploy permissions |
 | `surfalytics-github-serverless-dev` | Lambda function deployed by Serverless Framework (Week 4) |
+| `surfalytics-glue` | Glue Spark job + dedicated `surfalytics-glue-role` (Week 9) |
+| `surfalytics-athena` | Glue catalog DB/table over the Discord data lake + Athena workgroup (Week 11) |
+| `surfalytics-dbt` | ECR repo + ECS task def for the dbt-core Athena/Iceberg image (Week 12) |

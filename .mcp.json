@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "mwaa": {
+      "command": "/Users/dmitryanoshin/.local/bin/uvx",
+      "args": [
+        "--from",
+        "git+https://github.com/paschmaria/mwaa-mcp-server.git",
+        "mwaa-mcp-server"
+      ],
+      "env": {
+        "AWS_PROFILE": "local",
+        "AWS_REGION": "us-east-1",
+        "MWAA_MCP_READONLY": "false",
+        "FASTMCP_LOG_LEVEL": "ERROR"
+      }
+    }
+  }
+}

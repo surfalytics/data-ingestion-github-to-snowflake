@@ -1,0 +1,4 @@
+# dbt-core + the Athena adapter (community-maintained). The adapter pulls a
+# compatible dbt-core, but we pin the minor range explicitly for reproducibility.
+dbt-core>=1.9,<1.10
+dbt-athena-community>=1.9,<1.10

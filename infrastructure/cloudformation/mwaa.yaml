@@ -1,0 +1,467 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Week 10 - Smallest viable Amazon MWAA (Managed Workflows for Apache Airflow)
+  environment for the GitHub -> S3 ingestion DAG. Self-contained: creates its own
+  VPC (2 public + 2 private subnets, 1 NAT gateway), MWAA security group, a versioned
+  DAGs bucket, an Airflow execution role, and an mw1.micro MWAA environment with a
+  public web UI. MWAA requires private subnets for its workers; the single NAT gateway
+  gives those private workers outbound access to the GitHub API.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: surfalytics-github-mwaa
+    Description: Name of the MWAA environment.
+
+  EnvironmentClass:
+    Type: String
+    Default: mw1.micro
+    AllowedValues:
+      - mw1.micro
+      - mw1.small
+      - mw1.medium
+      - mw1.large
+    Description: MWAA environment class. mw1.micro is the smallest / cheapest.
+
+  AirflowVersion:
+    Type: String
+    Default: "2.10.3"
+    Description: Apache Airflow version for the MWAA environment.
+
+  RawCsvBucketName:
+    Type: String
+    Default: ""
+    Description: >
+      Destination bucket for the ingested CSVs. Leave blank to default to
+      surfalytics-raw-csv-<AccountId> (the convention used by the other stacks).
+
+  GitHubTokenSecretName:
+    Type: String
+    Default: surfalytics/data-ingestion/github-token
+    Description: Secrets Manager secret holding the GitHub token (read by the DAG).
+
+  RequirementsS3Path:
+    Type: String
+    Default: ""
+    Description: >
+      Optional path (within the DAGs bucket) to a requirements.txt to install.
+      Leave blank for the initial create — MWAA validates that the file already
+      exists, but the bucket is empty until the stack finishes. `requests` ships
+      with the MWAA base image, so the DAG works without it. To pin/add deps:
+      upload requirements.txt first, then redeploy with this set to
+      "requirements.txt".
+
+  VpcCidr:
+    Type: String
+    Default: 10.192.0.0/16
+    Description: CIDR block for the MWAA VPC.
+
+Conditions:
+  # When RawCsvBucketName is blank, fall back to the surfalytics-raw-csv-<account> convention.
+  RawCsvBucketProvided: !Not [!Equals [!Ref RawCsvBucketName, ""]]
+  # Only wire RequirementsS3Path into the env when a path was provided (it must
+  # already exist in the bucket, so it's omitted on the initial create).
+  HasRequirements: !Not [!Equals [!Ref RequirementsS3Path, ""]]
+
+Resources:
+  # ----------------------------------------------------------------------------
+  # Networking — MWAA requires 2 private subnets across 2 AZs. The 2 public
+  # subnets host the Internet Gateway + a single NAT gateway that gives the
+  # private MWAA workers outbound internet access (to reach the GitHub API).
+  # ----------------------------------------------------------------------------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-vpc"
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-igw"
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      InternetGatewayId: !Ref InternetGateway
+      VpcId: !Ref Vpc
+
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: 10.192.10.0/24
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-public-1"
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: 10.192.11.0/24
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-public-2"
+
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: 10.192.20.0/24
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-private-1"
+
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: 10.192.21.0/24
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-private-2"
+
+  NatEip:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+
+  # Single NAT gateway (in public subnet 1) shared by both private subnets to keep cost minimal.
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEip.AllocationId
+      SubnetId: !Ref PublicSubnet1
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-nat"
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-public-rt"
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      SubnetId: !Ref PublicSubnet1
+
+  PublicSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      SubnetId: !Ref PublicSubnet2
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-private-rt"
+
+  PrivateRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  PrivateSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      SubnetId: !Ref PrivateSubnet1
+
+  PrivateSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      SubnetId: !Ref PrivateSubnet2
+
+  # MWAA requires a security group that allows all traffic to/from itself.
+  MwaaSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub "Security group for ${EnvironmentName} MWAA environment"
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-sg"
+
+  MwaaSecurityGroupSelfIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref MwaaSecurityGroup
+      IpProtocol: "-1"
+      SourceSecurityGroupId: !Ref MwaaSecurityGroup
+      Description: Allow all traffic from the MWAA security group itself
+
+  MwaaSecurityGroupEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref MwaaSecurityGroup
+      IpProtocol: "-1"
+      CidrIp: 0.0.0.0/0
+      Description: Allow all outbound traffic (GitHub API, S3, AWS APIs via NAT)
+
+  # ----------------------------------------------------------------------------
+  # DAGs bucket — MWAA reads dags/ and requirements.txt from here. Versioning is
+  # required by MWAA. Public access fully blocked.
+  # ----------------------------------------------------------------------------
+  DagsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "surfalytics-mwaa-dags-${AWS::AccountId}"
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  # ----------------------------------------------------------------------------
+  # MWAA execution role — must be trusted by airflow.amazonaws.com /
+  # airflow-env.amazonaws.com. Policy follows the AWS MWAA docs, plus the DAG's
+  # own needs (write CSVs to the raw bucket, read the GitHub token).
+  # ----------------------------------------------------------------------------
+  MwaaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: surfalytics-mwaa-execution-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - airflow.amazonaws.com
+                - airflow-env.amazonaws.com
+            Action: sts:AssumeRole
+      Path: /service-role/
+      Policies:
+        - PolicyName: mwaa-execution-policy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: AirflowPublishMetrics
+                Effect: Allow
+                Action: airflow:PublishMetrics
+                Resource: !Sub "arn:aws:airflow:${AWS::Region}:${AWS::AccountId}:environment/${EnvironmentName}"
+              - Sid: DenyListAllBuckets
+                Effect: Deny
+                Action: s3:ListAllMyBuckets
+                Resource:
+                  - !GetAtt DagsBucket.Arn
+                  - !Sub "${DagsBucket.Arn}/*"
+              - Sid: ReadDagsBucket
+                Effect: Allow
+                Action:
+                  - s3:GetObject*
+                  - s3:GetBucket*
+                  - s3:List*
+                Resource:
+                  - !GetAtt DagsBucket.Arn
+                  - !Sub "${DagsBucket.Arn}/*"
+              - Sid: CloudWatchLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:CreateLogGroup
+                  - logs:PutLogEvents
+                  - logs:GetLogEvents
+                  - logs:GetLogRecord
+                  - logs:GetLogGroupFields
+                  - logs:GetQueryResults
+                Resource:
+                  - !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:airflow-${EnvironmentName}-*"
+              - Sid: CloudWatchLogGroupsDescribe
+                Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource: "*"
+              - Sid: CloudWatchMetrics
+                Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"
+              - Sid: SqsCeleryQueue
+                Effect: Allow
+                Action:
+                  - sqs:ChangeMessageVisibility
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                  - sqs:GetQueueUrl
+                  - sqs:ReceiveMessage
+                  - sqs:SendMessage
+                Resource: !Sub "arn:aws:sqs:${AWS::Region}:*:airflow-celery-*"
+              - Sid: KmsForAirflow
+                Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:DescribeKey
+                  - kms:GenerateDataKey*
+                  - kms:Encrypt
+                NotResource: !Sub "arn:aws:kms:*:${AWS::AccountId}:key/*"
+                Condition:
+                  StringLike:
+                    kms:ViaService:
+                      - !Sub "sqs.${AWS::Region}.amazonaws.com"
+                      - !Sub "s3.${AWS::Region}.amazonaws.com"
+              # --- The DAG's own permissions ---
+              - Sid: WriteRawCsvBucket
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !If
+                    - RawCsvBucketProvided
+                    - !Sub "arn:aws:s3:::${RawCsvBucketName}"
+                    - !Sub "arn:aws:s3:::surfalytics-raw-csv-${AWS::AccountId}"
+                  - !If
+                    - RawCsvBucketProvided
+                    - !Sub "arn:aws:s3:::${RawCsvBucketName}/*"
+                    - !Sub "arn:aws:s3:::surfalytics-raw-csv-${AWS::AccountId}/*"
+              - Sid: ReadGitHubToken
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${GitHubTokenSecretName}*"
+              # Lets the glue_spark_to_s3_daily DAG run (not modify) the Week 9 Glue job.
+              - Sid: RunGlueJobs
+                Effect: Allow
+                Action:
+                  - glue:StartJobRun
+                  - glue:GetJobRun
+                  - glue:GetJobRuns
+                  - glue:BatchStopJobRun
+                Resource: !Sub "arn:aws:glue:${AWS::Region}:${AWS::AccountId}:job/surfalytics-github-ingest-glue"
+              # Lets the discord_dbt_iceberg DAG (EcsRunTaskOperator) run the Week 12
+              # dbt container on Fargate and follow it to completion.
+              - Sid: RunDbtEcsTask
+                Effect: Allow
+                Action: ecs:RunTask
+                Resource: !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/surfalytics-dbt-athena-task:*"
+              - Sid: DescribeStopDbtEcsTasks
+                Effect: Allow
+                Action:
+                  - ecs:DescribeTasks
+                  - ecs:StopTask
+                Resource: !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task/surfalytics-github-ingest-cluster/*"
+              - Sid: DescribeEcsTaskDefinition
+                Effect: Allow
+                Action: ecs:DescribeTaskDefinition
+                Resource: "*"
+              # PassRole for the task's execution + task role (both surfalytics-dbt-athena-role).
+              - Sid: PassDbtTaskRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub "arn:aws:iam::${AWS::AccountId}:role/surfalytics-dbt-athena-role"
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: ecs-tasks.amazonaws.com
+              # Lets the operator stream the dbt container's CloudWatch logs into the task log.
+              - Sid: ReadDbtTaskLogs
+                Effect: Allow
+                Action:
+                  - logs:GetLogEvents
+                  - logs:FilterLogEvents
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/ecs/surfalytics-dbt-athena:*"
+
+  # ----------------------------------------------------------------------------
+  # MWAA environment — mw1.micro, public web UI, single scheduler + 1 worker.
+  # Task logging to CloudWatch enabled (the DAG logs land in the Task log group).
+  # ----------------------------------------------------------------------------
+  MwaaEnvironment:
+    Type: AWS::MWAA::Environment
+    Properties:
+      Name: !Ref EnvironmentName
+      AirflowVersion: !Ref AirflowVersion
+      EnvironmentClass: !Ref EnvironmentClass
+      MaxWorkers: 1
+      MinWorkers: 1
+      Schedulers: 1
+      WebserverAccessMode: PUBLIC_ONLY
+      SourceBucketArn: !GetAtt DagsBucket.Arn
+      DagS3Path: dags
+      RequirementsS3Path: !If [HasRequirements, !Ref RequirementsS3Path, !Ref "AWS::NoValue"]
+      ExecutionRoleArn: !GetAtt MwaaExecutionRole.Arn
+      NetworkConfiguration:
+        SecurityGroupIds:
+          - !Ref MwaaSecurityGroup
+        SubnetIds:
+          - !Ref PrivateSubnet1
+          - !Ref PrivateSubnet2
+      LoggingConfiguration:
+        DagProcessingLogs:
+          Enabled: true
+          LogLevel: INFO
+        SchedulerLogs:
+          Enabled: true
+          LogLevel: INFO
+        TaskLogs:
+          Enabled: true
+          LogLevel: INFO
+        WebserverLogs:
+          Enabled: true
+          LogLevel: INFO
+        WorkerLogs:
+          Enabled: true
+          LogLevel: INFO
+
+Outputs:
+  MwaaEnvironmentName:
+    Description: Name of the MWAA environment.
+    Value: !Ref MwaaEnvironment
+    Export:
+      Name: surfalytics-mwaa-EnvironmentName
+
+  WebserverUrl:
+    Description: Airflow web UI URL (IAM-authenticated).
+    Value: !GetAtt MwaaEnvironment.WebserverUrl
+    Export:
+      Name: surfalytics-mwaa-WebserverUrl
+
+  DagsBucketName:
+    Description: S3 bucket MWAA syncs DAGs and requirements.txt from.
+    Value: !Ref DagsBucket
+    Export:
+      Name: surfalytics-mwaa-DagsBucketName
+
+  ExecutionRoleArn:
+    Description: ARN of the MWAA execution role.
+    Value: !GetAtt MwaaExecutionRole.Arn
+    Export:
+      Name: surfalytics-mwaa-ExecutionRoleArn

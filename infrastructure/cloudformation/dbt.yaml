@@ -1,0 +1,149 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Week 12 — dbt-core (Athena/Iceberg) container infrastructure.
+  Creates the ECR repository for the dbt image, a CloudWatch log group, and an ECS
+  Fargate task definition that runs `dbt build` against the Discord lakehouse. The
+  task's execution + task role is the dbt role from the IAM stack (surfalytics-iam),
+  which carries the Athena/Glue/S3 write permissions.
+
+  Region note: this stack (and the ECR repo / ECS task def) is deployed in us-east-1
+  with the rest of the repo + MWAA, but the dbt container targets Athena/Glue/S3 in
+  us-west-2 via the DBT_AWS_REGION env var below — that is where the data lake lives.
+
+  The dbt CF stack does NOT create the marts Glue database; dbt creates
+  surfalytics_discord_marts itself on first run (it has glue:CreateDatabase).
+  Prerequisites: deploy iam.yaml first (exports the dbt task role ARN).
+  Deploy with: bash infrastructure/scripts/deploy-stack.sh dbt
+
+Parameters:
+  IAMStackName:
+    Type: String
+    Default: surfalytics-iam
+    Description: Name of the IAM stack that exports the dbt task role ARN.
+
+  ECRRepositoryName:
+    Type: String
+    Default: surfalytics-dbt-athena
+    Description: ECR repository name for the dbt-core image.
+
+  DbtAwsRegion:
+    Type: String
+    Default: us-west-2
+    Description: Region the dbt container targets for Athena/Glue/S3 (where the data lake lives).
+
+  DbtSchema:
+    Type: String
+    Default: surfalytics_discord_marts
+    Description: Glue database dbt writes the Iceberg marts into.
+
+  DbtWorkGroup:
+    Type: String
+    Default: surfalytics-athena
+    Description: Athena workgroup (engine v3) dbt runs queries in.
+
+  DataLakeBucket:
+    Type: String
+    Default: surfalytics-data-lake-raw
+    Description: Bucket holding the data lake, Iceberg warehouse, and Athena results.
+
+  TaskCpu:
+    Type: String
+    Default: '1024'
+    Description: Fargate task CPU units.
+
+  TaskMemory:
+    Type: String
+    Default: '2048'
+    Description: Fargate task memory (MiB).
+
+Resources:
+
+  ECRRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Ref ECRRepositoryName
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [{
+              "rulePriority": 1,
+              "description": "Keep last 5 images",
+              "selection": {
+                "tagStatus": "any",
+                "countType": "imageCountMoreThan",
+                "countNumber": 5
+              },
+              "action": { "type": "expire" }
+            }]
+          }
+      Tags:
+        - Key: Purpose
+          Value: surfalytics-dbt-athena
+
+  DbtLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/ecs/surfalytics-dbt-athena
+      RetentionInDays: 14
+
+  DbtTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: surfalytics-dbt-athena-task
+      Cpu: !Ref TaskCpu
+      Memory: !Ref TaskMemory
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      RuntimePlatform:
+        CpuArchitecture: X86_64
+        OperatingSystemFamily: LINUX
+      ExecutionRoleArn: !ImportValue
+        'Fn::Sub': '${IAMStackName}-DbtTaskRoleArn'
+      TaskRoleArn: !ImportValue
+        'Fn::Sub': '${IAMStackName}-DbtTaskRoleArn'
+      ContainerDefinitions:
+        - Name: dbt
+          Image: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${ECRRepositoryName}:latest'
+          Essential: true
+          # Default command; override per run (e.g. ["run","--select","fct_messages"]).
+          Command:
+            - build
+          Environment:
+            - Name: DBT_AWS_REGION
+              Value: !Ref DbtAwsRegion
+            - Name: DBT_SCHEMA
+              Value: !Ref DbtSchema
+            - Name: DBT_WORKGROUP
+              Value: !Ref DbtWorkGroup
+            - Name: DBT_S3_DATA
+              Value: !Sub 's3://${DataLakeBucket}/iceberg/'
+            - Name: DBT_S3_STAGING
+              Value: !Sub 's3://${DataLakeBucket}/athena-results/dbt/'
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref DbtLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: dbt
+
+Outputs:
+  ECRRepositoryUri:
+    Description: Full ECR URI for docker push (without tag).
+    Value: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${ECRRepositoryName}'
+    Export:
+      Name: !Sub '${AWS::StackName}-ECRRepositoryUri'
+
+  TaskDefinitionArn:
+    Description: dbt ECS task definition ARN (referenced by the MWAA DAG later).
+    Value: !Ref DbtTaskDefinition
+    Export:
+      Name: !Sub '${AWS::StackName}-TaskDefinitionArn'
+
+  LogGroupName:
+    Description: CloudWatch log group for dbt task runs.
+    Value: !Ref DbtLogGroup
+    Export:
+      Name: !Sub '${AWS::StackName}-LogGroupName'

@@ -7,7 +7,12 @@
 #   bash infrastructure/scripts/deploy-stack.sh batch         # AWS Batch infrastructure (ECR, compute env, job queue)
 #   bash infrastructure/scripts/deploy-stack.sh stepfunctions # Step Functions pipeline (GitHub ingest Lambda)
 #   bash infrastructure/scripts/deploy-stack.sh ecs           # ECS Fargate cluster + task definition
+#   bash infrastructure/scripts/deploy-stack.sh glue          # Glue (Spark) job + dedicated Glue role
+#   bash infrastructure/scripts/deploy-stack.sh glue-pyshell   # Glue Python Shell job + dedicated Glue role
 #   bash infrastructure/scripts/deploy-stack.sh eventbridge  # EventBridge schedule → StartExecution on that state machine
+#   bash infrastructure/scripts/deploy-stack.sh mwaa          # Managed Airflow (MWAA) env + VPC for the GitHub→S3 DAG
+#   bash infrastructure/scripts/deploy-stack.sh athena        # Athena workgroup + Glue catalog DB/table over the Discord data lake
+#   bash infrastructure/scripts/deploy-stack.sh dbt           # ECR repo + ECS task def for the dbt-core Athena/Iceberg image (Week 12)
 #
 # Optional env vars:
 #   AWS_PROFILE      override the deploying profile (default: local)
@@ -32,11 +37,23 @@
 #
 # iam optional env var:
 #   LAMBDA_ENV_KMS_KEY_ID  KMS key ID or ARN for CMK-encrypted Lambda env vars; creates a KMS grant
+#
+# athena / dbt optional env var:
+#   DATA_LAKE_BUCKET  override the Discord data-lake bucket (default: surfalytics-data-lake-raw)
+#   IAM_STACK_NAME    (dbt) IAM stack that exports the dbt task role ARN (default: surfalytics-iam)
+#
+# mwaa optional env vars:
+#   MWAA_AIRFLOW_VERSION       Apache Airflow version       (template default: 2.10.3)
+#   MWAA_ENVIRONMENT_CLASS     env class                    (template default: mw1.micro)
+#   GITHUB_TOKEN_SECRET_NAME   Secrets Manager secret name  (template default: surfalytics/data-ingestion/github-token)
+#   MWAA_REQUIREMENTS_PATH     requirements.txt path in the DAGs bucket; leave unset on the FIRST
+#                              deploy (file must already exist). After uploading DAGs, redeploy
+#                              with MWAA_REQUIREMENTS_PATH=requirements.txt to pin/add deps.
 set -euo pipefail
 
 SERVICE="${1:-}"
 if [[ -z "$SERVICE" ]]; then
-  echo "Usage: bash deploy-stack.sh <iam|serverless|batch|ecs|stepfunctions|eventbridge>" >&2
+  echo "Usage: bash deploy-stack.sh <iam|serverless|batch|ecs|glue|glue-pyshell|stepfunctions|eventbridge|mwaa|athena|dbt>" >&2
   exit 1
 fi
 
@@ -120,6 +137,20 @@ case "$SERVICE" in
     STACK_NAME="surfalytics-ecs"
     TEMPLATE="${SCRIPT_DIR}/../cloudformation/ecs.yaml"
     ;;
+  glue)
+    STACK_NAME="surfalytics-glue"
+    TEMPLATE="${SCRIPT_DIR}/../cloudformation/glue.yaml"
+    # Glue is fully managed — no subnet/SG discovery needed.
+    # The PySpark script must already be in S3 (09_aws_glue_pyspark_query_github_api/deploy.sh
+    # uploads it before invoking this). Glue reads it from S3 at each run.
+    ;;
+  glue-pyshell)
+    STACK_NAME="surfalytics-glue-python-shell"
+    TEMPLATE="${SCRIPT_DIR}/../cloudformation/glue-python-shell.yaml"
+    # Glue is fully managed — no subnet/SG discovery needed.
+    # The Python Shell script must already be in S3 (08_aws_glue_python_shell_query_github_api/deploy.sh
+    # uploads it before invoking this). Glue reads it from S3 at each run.
+    ;;
   eventbridge)
     STACK_NAME="surfalytics-eventbridge-github-ingest"
     TEMPLATE="${SCRIPT_DIR}/../cloudformation/eventbridge-github-ingest-schedule.yaml"
@@ -136,8 +167,46 @@ case "$SERVICE" in
       DEPLOY_OVERRIDES+=("ScheduleExecutionInput=${SCHEDULE_INPUT}")
     fi
     ;;
+  mwaa)
+    STACK_NAME="surfalytics-mwaa"
+    TEMPLATE="${SCRIPT_DIR}/../cloudformation/mwaa.yaml"
+    # Self-contained: the template creates its own VPC + subnets, so there is no
+    # subnet/SG discovery here. MWAA environment creation takes ~20-30 minutes.
+    if [[ -n "${MWAA_AIRFLOW_VERSION:-}" ]]; then
+      DEPLOY_OVERRIDES+=("AirflowVersion=${MWAA_AIRFLOW_VERSION}")
+    fi
+    if [[ -n "${MWAA_ENVIRONMENT_CLASS:-}" ]]; then
+      DEPLOY_OVERRIDES+=("EnvironmentClass=${MWAA_ENVIRONMENT_CLASS}")
+    fi
+    if [[ -n "${GITHUB_TOKEN_SECRET_NAME:-}" ]]; then
+      DEPLOY_OVERRIDES+=("GitHubTokenSecretName=${GITHUB_TOKEN_SECRET_NAME}")
+    fi
+    if [[ -n "${MWAA_REQUIREMENTS_PATH:-}" ]]; then
+      DEPLOY_OVERRIDES+=("RequirementsS3Path=${MWAA_REQUIREMENTS_PATH}")
+    fi
+    ;;
+  athena)
+    STACK_NAME="surfalytics-athena"
+    TEMPLATE="${SCRIPT_DIR}/../cloudformation/athena.yaml"
+    # Fully managed — no subnet/SG discovery. The NDJSON copy must already exist
+    # in S3 (11_aws_athena_data_lake/src/convert_discord_to_ndjson.py materializes it).
+    if [[ -n "${DATA_LAKE_BUCKET:-}" ]]; then
+      DEPLOY_OVERRIDES+=("DataLakeBucket=${DATA_LAKE_BUCKET}")
+    fi
+    ;;
+  dbt)
+    STACK_NAME="surfalytics-dbt"
+    TEMPLATE="${SCRIPT_DIR}/../cloudformation/dbt.yaml"
+    # ECR repo + ECS task def for the dbt-core image (Week 12). Deployed in us-east-1
+    # (with the rest of the repo) but the container targets Athena in us-west-2.
+    # Imports the dbt task role from the IAM stack — deploy iam first.
+    DEPLOY_OVERRIDES+=("IAMStackName=${IAM_STACK_NAME:-surfalytics-iam}")
+    if [[ -n "${DATA_LAKE_BUCKET:-}" ]]; then
+      DEPLOY_OVERRIDES+=("DataLakeBucket=${DATA_LAKE_BUCKET}")
+    fi
+    ;;
   *)
-    echo "Unknown service '${SERVICE}'. Use: iam, serverless, batch, ecs, stepfunctions, or eventbridge." >&2
+    echo "Unknown service '${SERVICE}'. Use: iam, serverless, batch, ecs, glue, glue-pyshell, stepfunctions, eventbridge, mwaa, athena, or dbt." >&2
     exit 1
     ;;
 esac

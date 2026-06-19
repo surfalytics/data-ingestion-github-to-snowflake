@@ -1,0 +1,8 @@
+# MWAA requirements for the github_to_s3_daily DAG (Airflow 2.10.3).
+#
+# Only `requests` is needed — boto3 ships with MWAA, and this week's DAG uses the
+# stdlib csv/logging modules instead of pandas/rich (see dags/github_ingest.py).
+#
+# MWAA installs these against the Airflow 2.10.3 provider constraints:
+#   https://raw.githubusercontent.com/apache/airflow/constraints-2.10.3/constraints-3.11.txt
+requests==2.32.3
